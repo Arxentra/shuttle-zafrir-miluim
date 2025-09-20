@@ -45,7 +45,7 @@ config:
   cors:
     # Comma-separated list of allowed origins
     # Default includes common local development URLs
-    allowedOrigins: "http://localhost:3000,http://127.0.0.1:3000,https://arx-front.arxentra.com"
+    allowedOrigins: "http://localhost:3000,http://127.0.0.1:3000"
     # For production, update to your actual domains:
     # allowedOrigins: "https://arxentra.com,https://www.arxentra.com,https://arx-front.arxentra.com"
     allowCredentials: true
