@@ -1,19 +1,344 @@
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from typing import List, Optional
 import pandas as pd
 import io
+import os
+import csv as csv_module
 from uuid import UUID
-from datetime import date
+from datetime import date, datetime
+from pathlib import Path
 
 from ..database import get_database_session
 from ..models import ShuttleRegistration, ShuttleSchedule, Shuttle, Company
 from ..schemas import MessageResponse
 from ..auth import get_current_active_user, AdminUser
+from ..logging_manager import logger_manager
 
 router = APIRouter()
+
+# Configure CSV upload directory
+UPLOAD_DIR = Path("uploads/csv")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+@router.post("/upload-and-process")
+async def upload_and_process_csv(
+    csvFile: UploadFile = File(...),
+    shuttle_id: str = Form(...),
+    db: AsyncSession = Depends(get_database_session),
+    current_user: AdminUser = Depends(get_current_active_user)
+):
+    if not csvFile.filename or not csvFile.filename.endswith('.csv'):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File must be a CSV"
+        )
+
+    try:
+        # Verify shuttle exists
+        result = await db.execute(
+            select(Shuttle).where(Shuttle.id == UUID(shuttle_id))
+        )
+        shuttle = result.scalar_one_or_none()
+
+        if not shuttle:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Shuttle not found"
+            )
+
+        # Read CSV file
+        content = await csvFile.read()
+        csv_text = content.decode('utf-8')
+        csv_reader = csv_module.DictReader(io.StringIO(csv_text))
+
+        # Delete existing schedules for this shuttle
+        await db.execute(
+            delete(ShuttleSchedule).where(ShuttleSchedule.shuttle_id == UUID(shuttle_id))
+        )
+
+        processed_count = 0
+        errors = []
+
+        for row_num, row in enumerate(csv_reader, start=1):
+            try:
+                # Extract data from CSV row
+                time_slot = row.get('time_slot', '').strip()
+                route_description = row.get('route_description', '').strip()
+                sort_order = row.get('sort_order', str(row_num)).strip()
+                is_break = row.get('is_break', 'false').strip().lower() in ['true', '1', 'yes']
+
+                if not time_slot:
+                    errors.append(f"Row {row_num}: Missing time_slot")
+                    continue
+
+                # Create schedule entry
+                schedule = ShuttleSchedule(
+                    shuttle_id=UUID(shuttle_id),
+                    time_slot=time_slot,
+                    route_description=route_description or '',
+                    is_break=is_break,
+                    sort_order=int(sort_order) if sort_order.isdigit() else row_num,
+                    is_active=True
+                )
+
+                db.add(schedule)
+                processed_count += 1
+
+            except Exception as e:
+                errors.append(f"Row {row_num}: {str(e)}")
+                logger_manager.error(f"Error processing CSV row {row_num}", {
+                    "error": str(e),
+                    "shuttle_id": shuttle_id
+                })
+
+        # Update shuttle CSV status
+        shuttle.csv_status = 'success' if processed_count > 0 else 'error'
+        shuttle.csv_uploaded_at = datetime.utcnow()
+
+        # Save file path
+        filename = f"{shuttle_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
+        file_path = UPLOAD_DIR / filename
+        file_path.write_text(csv_text)
+        shuttle.csv_file_path = str(file_path)
+
+        await db.commit()
+
+        logger_manager.info(f"CSV processed for shuttle {shuttle_id}", {
+            "processed_records": processed_count,
+            "errors_count": len(errors),
+            "shuttle_id": shuttle_id
+        })
+
+        response_message = f"Successfully processed {processed_count} records"
+        if errors:
+            response_message += f". Errors: {len(errors)} rows failed"
+
+        return {
+            "success": True,
+            "processed_records": processed_count,
+            "filename": filename,
+            "message": response_message,
+            "errors": errors[:10] if errors else []
+        }
+
+    except Exception as e:
+        logger_manager.error(f"Error processing CSV upload", {
+            "error": str(e),
+            "shuttle_id": shuttle_id
+        })
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error processing CSV: {str(e)}"
+        )
+
+@router.post("/upload")
+async def upload_csv_file(
+    csvFile: UploadFile = File(...),
+    shuttle_id: str = Form(...),
+    db: AsyncSession = Depends(get_database_session),
+    current_user: AdminUser = Depends(get_current_active_user)
+):
+    if not csvFile.filename or not csvFile.filename.endswith('.csv'):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File must be a CSV"
+        )
+
+    try:
+        # Verify shuttle exists
+        result = await db.execute(
+            select(Shuttle).where(Shuttle.id == UUID(shuttle_id))
+        )
+        shuttle = result.scalar_one_or_none()
+
+        if not shuttle:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Shuttle not found"
+            )
+
+        # Save file
+        content = await csvFile.read()
+        filename = f"{shuttle_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
+        file_path = UPLOAD_DIR / filename
+        file_path.write_bytes(content)
+
+        # Update shuttle
+        shuttle.csv_file_path = str(file_path)
+        shuttle.csv_uploaded_at = datetime.utcnow()
+        shuttle.csv_status = 'uploaded'
+        await db.commit()
+
+        logger_manager.info(f"CSV uploaded for shuttle {shuttle_id}", {
+            "filename": filename,
+            "shuttle_id": shuttle_id
+        })
+
+        return {
+            "filename": filename,
+            "originalName": csvFile.filename
+        }
+
+    except Exception as e:
+        logger_manager.error(f"Error uploading CSV", {
+            "error": str(e),
+            "shuttle_id": shuttle_id
+        })
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error uploading CSV: {str(e)}"
+        )
+
+@router.post("/process")
+async def process_csv_file(
+    shuttle_id: str = Form(...),
+    file_path: str = Form(...),
+    db: AsyncSession = Depends(get_database_session),
+    current_user: AdminUser = Depends(get_current_active_user)
+):
+    try:
+        # Verify shuttle exists
+        result = await db.execute(
+            select(Shuttle).where(Shuttle.id == UUID(shuttle_id))
+        )
+        shuttle = result.scalar_one_or_none()
+
+        if not shuttle:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Shuttle not found"
+            )
+
+        # Verify file exists
+        csv_file = Path(file_path)
+        if not csv_file.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="CSV file not found"
+            )
+
+        # Read and process CSV
+        csv_text = csv_file.read_text()
+        csv_reader = csv_module.DictReader(io.StringIO(csv_text))
+
+        # Delete existing schedules for this shuttle
+        await db.execute(
+            delete(ShuttleSchedule).where(ShuttleSchedule.shuttle_id == UUID(shuttle_id))
+        )
+
+        processed_count = 0
+        errors = []
+
+        for row_num, row in enumerate(csv_reader, start=1):
+            try:
+                time_slot = row.get('time_slot', '').strip()
+                route_description = row.get('route_description', '').strip()
+                sort_order = row.get('sort_order', str(row_num)).strip()
+                is_break = row.get('is_break', 'false').strip().lower() in ['true', '1', 'yes']
+
+                if not time_slot:
+                    errors.append(f"Row {row_num}: Missing time_slot")
+                    continue
+
+                schedule = ShuttleSchedule(
+                    shuttle_id=UUID(shuttle_id),
+                    time_slot=time_slot,
+                    route_description=route_description or '',
+                    is_break=is_break,
+                    sort_order=int(sort_order) if sort_order.isdigit() else row_num,
+                    is_active=True
+                )
+
+                db.add(schedule)
+                processed_count += 1
+
+            except Exception as e:
+                errors.append(f"Row {row_num}: {str(e)}")
+
+        # Update shuttle status
+        shuttle.csv_status = 'success' if processed_count > 0 else 'error'
+        await db.commit()
+
+        return {
+            "success": True,
+            "processed_records": processed_count,
+            "errors": errors[:10] if errors else []
+        }
+
+    except Exception as e:
+        logger_manager.error(f"Error processing CSV file", {
+            "error": str(e),
+            "shuttle_id": shuttle_id
+        })
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error processing CSV: {str(e)}"
+        )
+
+@router.delete("/file/{filename}")
+async def delete_csv_file(
+    filename: str,
+    db: AsyncSession = Depends(get_database_session),
+    current_user: AdminUser = Depends(get_current_active_user)
+):
+    try:
+        file_path = UPLOAD_DIR / filename
+        if file_path.exists():
+            file_path.unlink()
+            logger_manager.info(f"CSV file deleted: {filename}")
+            return {"message": "File deleted successfully"}
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="File not found"
+            )
+    except Exception as e:
+        logger_manager.error(f"Error deleting CSV file", {
+            "error": str(e),
+            "filename": filename
+        })
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error deleting file: {str(e)}"
+        )
+
+@router.get("/logs/{shuttle_id}")
+async def get_csv_processing_logs(
+    shuttle_id: str,
+    db: AsyncSession = Depends(get_database_session),
+    current_user: AdminUser = Depends(get_current_active_user)
+):
+    try:
+        result = await db.execute(
+            select(Shuttle).where(Shuttle.id == UUID(shuttle_id))
+        )
+        shuttle = result.scalar_one_or_none()
+
+        if not shuttle:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Shuttle not found"
+            )
+
+        return {
+            "shuttle_id": shuttle_id,
+            "csv_file_path": shuttle.csv_file_path,
+            "csv_uploaded_at": shuttle.csv_uploaded_at,
+            "csv_status": shuttle.csv_status
+        }
+
+    except Exception as e:
+        logger_manager.error(f"Error getting CSV logs", {
+            "error": str(e),
+            "shuttle_id": shuttle_id
+        })
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error getting logs: {str(e)}"
+        )
 
 @router.post("/import-registrations", response_model=MessageResponse)
 async def import_registrations_csv(

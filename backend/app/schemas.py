@@ -46,7 +46,10 @@ class Shuttle(ShuttleBase, TimestampMixin):
     id: UUID
     company_id: UUID
     company_name: Optional[str] = None
-    
+    csv_file_path: Optional[str] = None
+    csv_uploaded_at: Optional[datetime] = None
+    csv_status: Optional[str] = "none"
+
     class Config:
         from_attributes = True
 

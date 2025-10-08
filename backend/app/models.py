@@ -20,33 +20,40 @@ class Company(Base):
 
 class Shuttle(Base):
     __tablename__ = "shuttles"
-    
+
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name = Column(String(255), nullable=False)
     company_id = Column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"))
     capacity = Column(Integer, default=50)
     status = Column(String(50), default="active")
+    csv_file_path = Column(String(500), nullable=True)
+    csv_uploaded_at = Column(DateTime(timezone=True), nullable=True)
+    csv_status = Column(String(50), default="none")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-    
+
     # Relationships
     company = relationship("Company", back_populates="shuttles")
     schedules = relationship("ShuttleSchedule", back_populates="shuttle")
 
 class ShuttleSchedule(Base):
     __tablename__ = "shuttle_schedules"
-    
+
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     shuttle_id = Column(UUID(as_uuid=True), ForeignKey("shuttles.id", ondelete="CASCADE"))
-    route_type = Column(String(50), nullable=False)  # 'savidor_to_tzafrir' or 'kiryat_aryeh_to_tzafrir'
-    direction = Column(String(50), nullable=False)   # 'outbound' or 'return'
-    departure_time = Column(Time, nullable=False)
+    route_type = Column(String(50), nullable=True)  # 'savidor_to_tzafrir' or 'kiryat_aryeh_to_tzafrir'
+    direction = Column(String(50), nullable=True)   # 'outbound' or 'return'
+    departure_time = Column(Time, nullable=True)
     arrival_time = Column(Time)
     days_of_week = Column(ARRAY(Integer), default=[1, 2, 3, 4, 5])  # 1=Monday, 7=Sunday
+    time_slot = Column(String(50), nullable=True)  # Simple time string from CSV
+    route_description = Column(String(500), nullable=True)  # Route description from CSV
+    sort_order = Column(Integer, default=0)  # Display order
+    is_break = Column(Boolean, default=False)  # Whether this is a break slot
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-    
+
     # Relationships
     shuttle = relationship("Shuttle", back_populates="schedules")
     registrations = relationship("ShuttleRegistration", back_populates="schedule")
