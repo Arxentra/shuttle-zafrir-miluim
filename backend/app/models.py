@@ -7,14 +7,16 @@ from .database import Base
 
 class Company(Base):
     __tablename__ = "companies"
-    
+
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name = Column(String(255), nullable=False)
     contact_email = Column(String(255))
     contact_phone = Column(String(50))
+    shuttle_number = Column(Integer, nullable=True)
+    is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-    
+
     # Relationships
     shuttles = relationship("Shuttle", back_populates="company")
 

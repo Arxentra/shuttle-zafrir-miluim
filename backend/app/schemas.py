@@ -13,6 +13,8 @@ class CompanyBase(BaseModel):
     name: str
     contact_email: Optional[EmailStr] = None
     contact_phone: Optional[str] = None
+    shuttle_number: Optional[int] = None
+    is_active: Optional[bool] = True
 
 class CompanyCreate(CompanyBase):
     pass
@@ -21,10 +23,12 @@ class CompanyUpdate(BaseModel):
     name: Optional[str] = None
     contact_email: Optional[EmailStr] = None
     contact_phone: Optional[str] = None
+    shuttle_number: Optional[int] = None
+    is_active: Optional[bool] = None
 
 class Company(CompanyBase, TimestampMixin):
     id: UUID
-    
+
     class Config:
         from_attributes = True
 
