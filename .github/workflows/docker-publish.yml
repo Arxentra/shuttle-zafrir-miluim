@@ -1,0 +1,398 @@
+name: UPR 106 Pipeline
+
+# Common environment variables used across jobs
+env:
+  REGISTRY: ghcr.io
+  PROJECT_NAME: "shuttle-zafrir-miluim"
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - '!deploy/**'
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+    tags: [ 'v*.*.*' ]
+  pull_request:
+    types: [closed]
+    branches:
+      - staging
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+  # Allow manual triggering via API
+  workflow_dispatch:
+    inputs:
+      component:
+        description: 'Component to build (back, front, or both)'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - back
+          - front
+          - both
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.changes.outputs.backend }}
+      frontend: ${{ steps.changes.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+      
+      # Check for file changes if triggered by push/PR
+      - uses: dorny/paths-filter@v2
+        id: filter
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          filters: |
+            backend:
+              - 'backend/**'
+            frontend:
+              - 'frontend/**'
+
+      # Set outputs based on workflow_dispatch input or path changes
+      - id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ github.event.inputs.component }}" = "both" ]; then
+              echo "backend=true" >> $GITHUB_OUTPUT
+              echo "frontend=true" >> $GITHUB_OUTPUT
+            elif [ "${{ github.event.inputs.component }}" = "back" ]; then
+              echo "backend=true" >> $GITHUB_OUTPUT
+              echo "frontend=false" >> $GITHUB_OUTPUT
+            elif [ "${{ github.event.inputs.component }}" = "front" ]; then
+              echo "backend=false" >> $GITHUB_OUTPUT
+              echo "frontend=true" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "backend=${{ steps.filter.outputs.backend }}" >> $GITHUB_OUTPUT
+            echo "frontend=${{ steps.filter.outputs.frontend }}" >> $GITHUB_OUTPUT
+          fi
+
+  build-backend:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      pull-requests: write
+      actions: write
+    env:
+      COMPONENT: back
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+      version: ${{ steps.version.outputs.version }}
+      
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate version tag and image name
+        id: version
+        run: |
+          VERSION="${{ env.PROJECT_NAME }}-${{ env.COMPONENT }}-$(date +'%Y%m%d')-${{ github.run_number }}"
+          IMAGE_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "version=backend-$VERSION" >> $GITHUB_OUTPUT
+          echo "image_name=$IMAGE_NAME" >> $GITHUB_OUTPUT
+
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@v3.5.0
+        with:
+          cosign-release: 'v2.2.4'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.0.0
+
+      - name: Log into registry ${{ env.REGISTRY }}
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}
+          tags: |
+            type=raw,value=${{ env.PROJECT_NAME }}-${{ env.COMPONENT }}-{{date 'YYYYMMDD'}}-${{ github.run_number }}
+            type=raw,value=latest
+
+      - name: Build and push Docker image
+        id: build-and-push
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            PROJECT_NAME=${{ env.PROJECT_NAME }}
+            COMPONENT=${{ env.COMPONENT }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sign the published Docker image
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: |
+          cosign sign --yes ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}:${{ steps.version.outputs.version }}@${DIGEST}
+          cosign sign --yes ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}:latest@${DIGEST}
+
+  build-frontend:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      pull-requests: write
+      actions: write
+    env:
+      REACT_APP_API_URL: https://3270354a-4ba5-4b87-8665-24c9279bb079.arxentra.app
+      REACT_APP_WS_URL: ws://3270354a-4ba5-4b87-8665-24c9279bb079.arxentra.app
+      COMPONENT: front
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        
+      # - name: Checkout frontend repository
+      #   uses: whyakari/github-repo-action@v3.1
+      #   with:
+      #     owner: ${{ env.externalGitOwner }}
+      #     repository: ${{ env.externalGitName }}
+      #     access-token: ${{ secrets.AVI_ADAM_PULL }}
+      #     depth: 1
+      #     branch: ${{ env.externalGitBranch }}
+
+      - name: Generate version tag and image name
+        id: version
+        run: |
+          VERSION="${{ env.PROJECT_NAME }}-${{ env.COMPONENT }}-$(date +'%Y%m%d')-${{ github.run_number }}"
+          IMAGE_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "version=frontend-$VERSION" >> $GITHUB_OUTPUT
+          echo "image_name=$IMAGE_NAME" >> $GITHUB_OUTPUT
+
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@v3.5.0
+        with:
+          cosign-release: 'v2.2.4'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.0.0
+
+      - name: Log into registry ${{ env.REGISTRY }}
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}
+          tags: |
+            type=raw,value=${{ env.PROJECT_NAME }}-${{ env.COMPONENT }}-{{date 'YYYYMMDD'}}-${{ github.run_number }}
+            type=raw,value=latest
+      - name: Build and push Docker image
+        id: build-and-push
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            REACT_APP_API_URL=${{ env.REACT_APP_API_URL }}
+            REACT_APP_WS_URL=${{ env.REACT_APP_WS_URL }}
+            PROJECT_NAME=${{ env.PROJECT_NAME }}
+            COMPONENT=${{ env.COMPONENT }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sign the published Docker image
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: |
+          cosign sign --yes ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}:${{ steps.version.outputs.version }}@${DIGEST}
+          cosign sign --yes ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}:latest@${DIGEST}
+
+  deploy:
+    needs: [detect-changes, build-backend, build-frontend]
+    if: |
+      always() &&
+      github.event_name != 'pull_request' && 
+      (needs.detect-changes.outputs.backend == 'true' || needs.detect-changes.outputs.frontend == 'true') &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    
+    strategy:
+      matrix:
+        component: ['back', 'front']
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout arxentra_helm repository
+        if: |
+          (matrix.component == 'back' && needs.detect-changes.outputs.backend == 'true') ||
+          (matrix.component == 'front' && needs.detect-changes.outputs.frontend == 'true')
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/arxentra_helm
+          path: arxentra_helm
+          token: ${{ secrets.CI_TOKEN }}
+
+      - name: Generate or Update ArgoCD Application manifest
+        if: |
+          (matrix.component == 'back' && needs.detect-changes.outputs.backend == 'true') ||
+          (matrix.component == 'front' && needs.detect-changes.outputs.frontend == 'true')
+        run: |
+          cd arxentra_helm
+          APP_FILE="upr-apps/projects/${{ env.PROJECT_NAME }}/${{ env.PROJECT_NAME }}-${{ matrix.component }}-app.yaml"
+          
+          if [ -f "$APP_FILE" ]; then
+            echo "Application exists, updating image tag..."
+            CURRENT_VERSION=$(grep "image.tag" "$APP_FILE" | awk -F 'value: ' '{print $2}')
+            echo "Current version: $CURRENT_VERSION"
+            
+            if [ "${{ matrix.component }}" = "back" ]; then
+              NEW_TAG=$(echo "${{ needs.build-backend.outputs.image_tag }}" | cut -d: -f2 | head -n1)
+            else
+              NEW_TAG=$(echo "${{ needs.build-frontend.outputs.image_tag }}" | cut -d: -f2 | head -n1)
+            fi
+            sed -i "/image.tag/{n;s|    value: .*|    value: $NEW_TAG|;}" "$APP_FILE"
+          else
+            echo "Creating new application manifest..."
+            if [ "${{ matrix.component }}" = "back" ]; then
+              REPO=$(echo "${{ needs.build-backend.outputs.image_tag }}" | cut -d " "  -f1 | head -n 1)
+              TAG=$(echo "${{ needs.build-backend.outputs.image_tag }}" | cut -d " " -f 1 | cut -d ":" -f 2 | head -n1)
+            else
+              REPO=$(echo "${{ needs.build-frontend.outputs.image_tag }}" | cut -d " "  -f1 | head -n 1)
+              TAG=$(echo "${{ needs.build-frontend.outputs.image_tag }}" | cut -d " " -f 1 | cut -d ":" -f 2 | head -n1)
+            fi
+            
+            cat > "$APP_FILE" << EOAPP
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata:
+            name: upr-${{ env.PROJECT_NAME }}-${{ matrix.component}}
+            namespace: arxentra-gitops
+            labels:
+              app.kubernetes.io/name: upr-${{ env.PROJECT_NAME }}-${{ matrix.component}}
+              app.kubernetes.io/component: ${{ matrix.component}}
+              managed-by: gitops
+          spec:
+            project: upr-${{ env.PROJECT_NAME }}
+            source:
+              repoURL: https://github.com/${{ github.repository_owner }}/arxentra-upr
+              targetRevision: main
+              path: ${{ env.PROJECT_NAME }}/helm/${{ matrix.component }}
+              helm:
+                valueFiles:
+                  - values.yaml
+                parameters:
+                  - name: image.repository
+                    value: $REPO
+                  - name: image.tag
+                    value: $TAG
+                  - name: ingress.enabled
+                    value: "true"
+                  - name: ingress.hosts[0]
+                    value: ${{ env.PROJECT_NAME }}-${{ matrix.component }}.arxentra.app
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: upr-${{ env.PROJECT_NAME }}
+            syncPolicy:
+              automated:
+                prune: true
+                selfHeal: true
+              syncOptions:
+                - CreateNamespace=true
+          EOAPP
+          fi
+
+      - name: Create PR in arxentra_helm repository
+        if: |
+          ((matrix.component == 'back' && needs.detect-changes.outputs.backend == 'true') ||
+          (matrix.component == 'front' && needs.detect-changes.outputs.frontend == 'true')) &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: peter-evans/create-pull-request@v5
+        id: cpr
+        with:
+          path: arxentra_helm
+          token: ${{ secrets.CI_TOKEN }}
+          commit-message: "Update upr-${{ env.PROJECT_NAME }}-${{ matrix.component }} image"
+          title: "[GitOps] Deploy ${{ env.PROJECT_NAME }} ${{ matrix.component }}"
+          body: |
+            ## 🚀 ${{ matrix.component }} Deployment Update
+            
+            **Application**: `${{ env.PROJECT_NAME }}-${{ matrix.component }}`  
+            **Image**: `${{ matrix.component == 'back' && needs.build-backend.outputs.image_tag || needs.build-frontend.outputs.image_tag }}`  
+            **Source Repository**: `${{ github.repository }}`  
+            **Triggered by**: `${{ github.event_name }}`  
+            **Source Commit**: `${{ github.sha }}`  
+            
+            ### Changes
+            - Updated ${{ matrix.component }} image tag
+            - ArgoCD will automatically sync this deployment
+            
+            ---
+            *This PR was automatically generated by the CI/CD pipeline*
+          branch: deploy/${{ env.PROJECT_NAME }}-${{ matrix.component }}-${{ github.run_number }}
+          base: main
+          delete-branch: true
+          labels: |
+            gitops
+            automated-pr
+      
+      - name: Enable auto-merge for PR
+        if: |
+          steps.cpr.outputs.pull-request-number &&
+          ((matrix.component == 'back' && needs.detect-changes.outputs.backend == 'true') ||
+          (matrix.component == 'front' && needs.detect-changes.outputs.frontend == 'true')) &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: peter-evans/enable-pull-request-automerge@v3
+        with:
+          token: ${{ secrets.CI_TOKEN }}
+          repository: ${{ github.repository_owner }}/arxentra_helm
+          pull-request-number: ${{ steps.cpr.outputs.pull-request-number }}
+          merge-method: squash
+          
+      - name: Auto-approve PR
+        if: |
+          steps.cpr.outputs.pull-request-number &&
+          ((matrix.component == 'back' && needs.detect-changes.outputs.backend == 'true') ||
+          (matrix.component == 'front' && needs.detect-changes.outputs.frontend == 'true')) &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: juliangruber/approve-pull-request-action@v2
+        with:
+          github-token: ${{ secrets.CI_TOKEN }}
+          number: ${{ steps.cpr.outputs.pull-request-number }}
+          repo: arxentra_helm
